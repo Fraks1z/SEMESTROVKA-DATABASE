@@ -325,10 +325,11 @@ BEFORE INSERT OR UPDATE ON visits
 FOR EACH ROW
 EXECUTE FUNCTION trg_fn_visits_guard();
 
-
+--Успешный проход (клиент #1, активный абонемент #1):
 INSERT INTO visits (client_id, club_id, membership_id, entry_time, exit_time)
 VALUES (1, 1, 1, TIMESTAMPTZ '2026-12-05 18:00:00+03', NULL);
 
+--Проверка блокировки (RAISE EXCEPTION) — попытка пройти по чужому абонементу (клиент #1 пробует абонемент #3 клиента #3):
 INSERT INTO visits (client_id, club_id, membership_id, entry_time, exit_time)
 VALUES (1, 1, 3, TIMESTAMPTZ '2026-12-05 18:05:00+03', NULL);
 
