@@ -246,6 +246,7 @@ SELECT * FROM v_visits_duration_report;
 SELECT * FROM v_active_locker_rentals_filtered;
 SELECT * FROM v_public_group_classes;
 
+--Func#1
 
 DROP FUNCTION IF EXISTS fn_create_client_membership(INTEGER, INTEGER, INTEGER, INTEGER, DATE, NUMERIC, NUMERIC, VARCHAR, VARCHAR);
 
@@ -401,6 +402,8 @@ EXCEPTION
 END;
 $$;
 
+--Func#2
+
 DROP FUNCTION IF EXISTS fn_update_membership_status(INTEGER, VARCHAR, VARCHAR);
 CREATE OR REPLACE FUNCTION fn_update_membership_status(
     p_membership_id INTEGER,
@@ -501,6 +504,268 @@ EXCEPTION
                             ('Ошибка обновления: ' || SQLERRM)::TEXT;
 END;
 $$;
+
+--Func#3
+
+DROP FUNCTION IF EXISTS fn_cancel_membership(INTEGER, VARCHAR, BOOLEAN);
+
+CREATE OR REPLACE FUNCTION fn_cancel_membership(
+    p_membership_id INTEGER,
+    p_reason        VARCHAR DEFAULT NULL,
+    p_refund        BOOLEAN DEFAULT TRUE
+)
+RETURNS TABLE (
+    op_status         VARCHAR,
+    out_membership_id INTEGER,
+    out_refund_id     INTEGER,
+    refund_amount     NUMERIC,
+    message           TEXT
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_old_status      VARCHAR(20);
+    v_contract_num    VARCHAR(40);
+    v_client_id       INTEGER;
+    v_club_id         INTEGER;
+    v_net_price       NUMERIC(10,2);
+    v_paid_amount     NUMERIC(10,2);
+    v_refund_amount   NUMERIC(10,2);
+    v_refund_id       INTEGER;
+    v_receipt_number  VARCHAR(40);
+    v_now             TIMESTAMPTZ := NOW();
+BEGIN
+    -- 1. ВАЛИДАЦИЯ АРГУМЕНТОВ
+    IF p_membership_id IS NULL THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            NULL::NUMERIC, 'membership_id обязателен'::TEXT;
+        RETURN;
+    END IF;
+
+    -- 2. ПРОВЕРКА СУЩЕСТВОВАНИЯ
+    SELECT cm.status, cm.contract_number, cm.client_id, cm.club_id,
+           (cm.actual_price - cm.discount_amount)
+    INTO v_old_status, v_contract_num, v_client_id, v_club_id, v_net_price
+    FROM client_memberships cm
+    WHERE cm.membership_id = p_membership_id;
+
+    IF NOT FOUND THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            NULL::NUMERIC,
+                            format('Абонемент #%s не найден', p_membership_id)::TEXT;
+        RETURN;
+    END IF;
+
+    -- 3. БИЗНЕС-ПРАВИЛА
+    IF v_old_status = 'cancelled' THEN
+        RETURN QUERY SELECT 'no_change'::VARCHAR, p_membership_id::INTEGER,
+                            NULL::INTEGER, 0::NUMERIC,
+                            'Абонемент уже отменён'::TEXT;
+        RETURN;
+    END IF;
+
+    IF v_old_status = 'expired' THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, p_membership_id::INTEGER,
+                            NULL::INTEGER, NULL::NUMERIC,
+                            'Нельзя отменить истёкший абонемент'::TEXT;
+        RETURN;
+    END IF;
+
+    -- 4. СУММА ФАКТИЧЕСКИ ОПЛАЧЕННОГО
+    SELECT COALESCE(SUM(p.amount), 0)
+    INTO v_paid_amount
+    FROM payments p
+    WHERE p.membership_id = p_membership_id
+      AND p.status = 'completed';
+
+    v_refund_amount := CASE WHEN p_refund THEN LEAST(v_paid_amount, v_net_price) ELSE 0 END;
+
+    -- 5. ОТМЕНА АБОНЕМЕНТА
+    UPDATE client_memberships cm
+    SET status = 'cancelled'
+    WHERE cm.membership_id = p_membership_id;
+
+    -- 6. ВОЗВРАТ ПЛАТЕЖА (если требуется)
+    IF p_refund AND v_refund_amount > 0 THEN
+        v_receipt_number := 'RFD-' || TO_CHAR(NOW(), 'YYYY') || '-' ||
+            LPAD((SELECT COUNT(*) + 1 FROM payments p
+                  WHERE p.receipt_number LIKE 'RFD-%'
+                    AND EXTRACT(YEAR FROM p.paid_at) = EXTRACT(YEAR FROM NOW()))::TEXT, 4, '0');
+
+        INSERT INTO payments (
+            receipt_number, client_id, club_id, membership_id,
+            amount, payment_method, status, paid_at
+        ) VALUES (
+            v_receipt_number, v_client_id, v_club_id, p_membership_id,
+            v_refund_amount, 'transfer', 'refunded', v_now
+        )
+        RETURNING payments.payment_id INTO v_refund_id;
+    END IF;
+
+    -- 7. АУДИТ
+    INSERT INTO audit_log (table_name, record_id, action_type, changed_by, details, changed_at)
+    VALUES (
+        'client_memberships', p_membership_id::TEXT, 'CANCEL', CURRENT_USER,
+        format('Абонемент %s отменён (был %s). Возврат: %s%s',
+               v_contract_num, v_old_status,
+               CASE WHEN p_refund THEN v_refund_amount::TEXT ELSE '0' END,
+               CASE WHEN p_reason IS NOT NULL THEN '. Причина: ' || p_reason ELSE '' END),
+        v_now
+    );
+
+    -- 8. УСПЕХ
+    RETURN QUERY SELECT 'success'::VARCHAR, p_membership_id::INTEGER,
+                        v_refund_id::INTEGER, v_refund_amount::NUMERIC,
+                        format('Абонемент %s отменён. Возврат: %s',
+                               v_contract_num, v_refund_amount)::TEXT;
+
+EXCEPTION
+    WHEN unique_violation THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            NULL::NUMERIC,
+                            ('Нарушение уникальности: ' || SQLERRM)::TEXT;
+    WHEN OTHERS THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            NULL::NUMERIC,
+                            ('Непредвиденная ошибка: ' || SQLERRM)::TEXT;
+END;
+$$;
+
+--Func#4
+
+DROP FUNCTION IF EXISTS fn_register_visit(INTEGER, INTEGER, INTEGER);
+
+CREATE OR REPLACE FUNCTION fn_register_visit(
+    p_client_id     INTEGER,
+    p_club_id       INTEGER,
+    p_membership_id INTEGER DEFAULT NULL
+)
+RETURNS TABLE (
+    op_status   VARCHAR,
+    out_visit_id INTEGER,
+    membership_id INTEGER,
+    message     TEXT
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_membership_id INTEGER;
+    v_visit_id      INTEGER;
+    v_end_date      DATE;
+    v_status        VARCHAR(20);
+    v_open_visit    INTEGER;
+BEGIN
+    -- 1. ВАЛИДАЦИЯ
+    IF p_client_id IS NULL OR p_club_id IS NULL THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            'client_id и club_id обязательны'::TEXT;
+        RETURN;
+    END IF;
+
+    -- 2. ПРОВЕРКА КЛИЕНТА И КЛУБА
+    IF NOT EXISTS (SELECT 1 FROM clients WHERE client_id = p_client_id AND is_deleted = FALSE) THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            format('Клиент #%s не найден или удалён', p_client_id)::TEXT;
+        RETURN;
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM clubs WHERE club_id = p_club_id AND is_deleted = FALSE AND is_active = TRUE) THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            format('Клуб #%s не найден, удалён или неактивен', p_club_id)::TEXT;
+        RETURN;
+    END IF;
+
+    -- 3. ЗАПРЕТ ПОВТОРНОГО ВХОДА (незакрытый визит)
+    SELECT v.visit_id INTO v_open_visit
+    FROM visits v
+    WHERE v.client_id = p_client_id
+      AND v.exit_time IS NULL
+    LIMIT 1;
+
+    IF FOUND THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, v_open_visit::INTEGER, NULL::INTEGER,
+                            format('У клиента #%s уже есть открытый визит #%s',
+                                   p_client_id, v_open_visit)::TEXT;
+        RETURN;
+    END IF;
+
+    -- 4. ПОИСК АКТИВНОГО АБОНЕМЕНТА (если membership_id не задан)
+    IF p_membership_id IS NULL THEN
+        SELECT cm.membership_id, cm.end_date, cm.status
+        INTO v_membership_id, v_end_date, v_status
+        FROM client_memberships cm
+        WHERE cm.client_id = p_client_id
+          AND cm.status = 'active'
+          AND cm.end_date >= CURRENT_DATE
+        ORDER BY cm.end_date DESC
+        LIMIT 1;
+
+        IF NOT FOUND THEN
+            RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                                format('У клиента #%s нет активного абонемента', p_client_id)::TEXT;
+            RETURN;
+        END IF;
+    ELSE
+        SELECT cm.membership_id, cm.end_date, cm.status
+        INTO v_membership_id, v_end_date, v_status
+        FROM client_memberships cm
+        WHERE cm.membership_id = p_membership_id
+          AND cm.client_id = p_client_id;
+
+        IF NOT FOUND THEN
+            RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                                format('Абонемент #%s не найден у клиента #%s',
+                                       p_membership_id, p_client_id)::TEXT;
+            RETURN;
+        END IF;
+
+        IF v_status <> 'active' THEN
+            RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, v_membership_id::INTEGER,
+                                format('Абонемент #%s не активен (статус: %s)',
+                                       v_membership_id, v_status)::TEXT;
+            RETURN;
+        END IF;
+
+        IF v_end_date < CURRENT_DATE THEN
+            RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, v_membership_id::INTEGER,
+                                format('Срок абонемента #%s истёк %s',
+                                       v_membership_id, v_end_date)::TEXT;
+            RETURN;
+        END IF;
+    END IF;
+
+    -- 5. РЕГИСТРАЦИЯ ПРОХОДА
+    INSERT INTO visits (client_id, club_id, membership_id, entry_time)
+    VALUES (p_client_id, p_club_id, v_membership_id, NOW())
+    RETURNING visits.visit_id INTO v_visit_id;
+
+    -- 6. АУДИТ
+    INSERT INTO audit_log (table_name, record_id, action_type, changed_by, details, changed_at)
+    VALUES (
+        'visits', v_visit_id::TEXT, 'INSERT', CURRENT_USER,
+        format('Проход клиента #%s в клуб #%s по абонементу #%s',
+               p_client_id, p_club_id, v_membership_id),
+        NOW()
+    );
+
+    RETURN QUERY SELECT 'success'::VARCHAR, v_visit_id::INTEGER,
+                        v_membership_id::INTEGER,
+                        format('Проход #%s зарегистрирован (абонемент #%s)',
+                               v_visit_id, v_membership_id)::TEXT;
+
+EXCEPTION
+    WHEN unique_violation THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            ('Нарушение уникальности: ' || SQLERRM)::TEXT;
+    WHEN foreign_key_violation THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            ('Нарушение внешнего ключа: ' || SQLERRM)::TEXT;
+    WHEN OTHERS THEN
+        RETURN QUERY SELECT 'error'::VARCHAR, NULL::INTEGER, NULL::INTEGER,
+                            ('Непредвиденная ошибка: ' || SQLERRM)::TEXT;
+END;
+$$;
+
 
 CREATE OR REPLACE FUNCTION trg_fn_visits_guard()
 RETURNS TRIGGER
