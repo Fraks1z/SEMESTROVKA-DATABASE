@@ -1,0 +1,118 @@
+CREATE OR REPLACE FUNCTION trg_fn_memberships_prepare()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_duration_days SMALLINT;
+    v_is_deleted BOOLEAN;
+BEGIN
+    IF NEW.discount_amount IS NULL THEN
+        NEW.discount_amount := 0.00;
+    END IF;
+
+    IF NEW.discount_amount < 0 OR NEW.discount_amount > NEW.actual_price THEN
+        RAISE EXCEPTION 'Некорректная скидка (%): должна быть от 0 до суммы договора (%)',
+            NEW.discount_amount, NEW.actual_price;
+    END IF;
+
+    SELECT duration_days, is_deleted
+    INTO v_duration_days, v_is_deleted
+    FROM membership_types
+    WHERE membership_type_id = NEW.membership_type_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Тариф абонемента #% не найден', NEW.membership_type_id;
+    END IF;
+
+    IF v_is_deleted THEN
+        RAISE EXCEPTION 'Нельзя оформить абонемент по удаленному тарифу #%', NEW.membership_type_id;
+    END IF;
+
+    IF NEW.end_date IS NULL THEN
+        NEW.end_date := NEW.start_date + v_duration_days;
+    END IF;
+
+    IF NEW.end_date < NEW.start_date THEN
+        RAISE EXCEPTION 'Дата окончания (%) не может быть раньше даты начала (%)',
+            NEW.end_date, NEW.start_date;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION trg_fn_memberships_audit()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        INSERT INTO audit_log (table_name, record_id, action_type, changed_by, details)
+        VALUES (
+            'client_memberships',
+            NEW.membership_id::TEXT,
+            'INSERT',
+            CURRENT_USER,
+            format(
+                'Оформлен договор %s (клиент #%s, статус %s, цена %s, скидка %s)',
+                NEW.contract_number, NEW.client_id, NEW.status, NEW.actual_price, NEW.discount_amount
+            )
+        );
+    ELSIF TG_OP = 'UPDATE' THEN
+        IF NEW.status IS DISTINCT FROM OLD.status
+           OR NEW.actual_price IS DISTINCT FROM OLD.actual_price
+           OR NEW.discount_amount IS DISTINCT FROM OLD.discount_amount
+           OR NEW.end_date IS DISTINCT FROM OLD.end_date THEN
+            INSERT INTO audit_log (table_name, record_id, action_type, changed_by, details)
+            VALUES (
+                'client_memberships',
+                NEW.membership_id::TEXT,
+                CASE WHEN NEW.status = 'cancelled' THEN 'CANCEL' ELSE 'UPDATE' END,
+                CURRENT_USER,
+                format(
+                    'Изменен договор %s: статус %s -> %s, цена %s -> %s, окончание %s -> %s',
+                    NEW.contract_number, OLD.status, NEW.status,
+                    OLD.actual_price, NEW.actual_price, OLD.end_date, NEW.end_date
+                )
+            );
+        END IF;
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_memberships_before_ins_upd ON client_memberships;
+CREATE TRIGGER trg_memberships_before_ins_upd
+BEFORE INSERT OR UPDATE ON client_memberships
+FOR EACH ROW
+EXECUTE FUNCTION trg_fn_memberships_prepare();
+
+DROP TRIGGER IF EXISTS trg_memberships_after_ins_upd ON client_memberships;
+CREATE TRIGGER trg_memberships_after_ins_upd
+AFTER INSERT OR UPDATE ON client_memberships
+FOR EACH ROW
+EXECUTE FUNCTION trg_fn_memberships_audit();
+
+--Проверка ошибки при некорректной скидке:--
+
+INSERT INTO client_memberships (
+    contract_number, client_id, club_id, membership_type_id, sold_by_employee_id,
+    start_date, end_date, actual_price, discount_amount, status
+) VALUES (
+    'CNT-TEST-ERR', 1, 1, 2, 3,
+    DATE '2026-12-14', DATE '2027-01-13', 4900.00, 6000.00, 'active'
+);
+
+--Проверка записи в audit_log после обновления договора #1:
+
+UPDATE client_memberships
+SET discount_amount = 500.00
+WHERE membership_id = 1;
+
+SELECT *
+FROM audit_log
+WHERE table_name = 'client_memberships' AND record_id = '1'
+ORDER BY audit_id DESC;
+
+
